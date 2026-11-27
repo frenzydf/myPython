@@ -3,6 +3,8 @@ import ipaddress
 import re
 import sys
 import time
+from datetime import datetime, timezone
+
 import boto3
 
 QUERY_FILE = "test-query.txt"
@@ -109,28 +111,103 @@ def parse_query_text(raw: str) -> tuple[str, list[str], int | None, int | None]:
     return rest.strip(), log_groups, start_seconds, end_seconds
 
 
-def parse_query_file(path: str) -> tuple[str, list[str], int, int]:
-    """Lee un archivo de query y devuelve (query, log_groups, start_offset, end_offset)."""
+ABS_TS_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z')
+REL_TS_RE = re.compile(r'-?\d+[smhdw]', re.IGNORECASE)
+
+
+def _parse_abs_ts(value: str) -> int:
+    """'2026-11-27T05:55:00.000Z' (UTC) -> epoch en segundos."""
+    return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
+               .replace(tzinfo=timezone.utc).timestamp())
+
+
+def _fmt_abs_ts(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+def _source_start_end(raw: str) -> tuple[str | None, str | None]:
+    """Devuelve los valores crudos de START= y END= de las cláusulas SOURCE iniciales."""
+    start = end = None
+    rest = raw.strip()
+    while True:
+        m = re.match(r'SOURCE\s+(.*?)\s*\|\s*', rest, re.IGNORECASE | re.DOTALL)
+        if not m:
+            break
+        clause, rest = m.group(1), rest[m.end():]
+        sm = re.search(r'START=(\S+)', clause, re.IGNORECASE)
+        em = re.search(r'END=(\S+)', clause, re.IGNORECASE)
+        start = start or (sm.group(1) if sm else None)
+        end = end or (em.group(1) if em else None)
+    return start, end
+
+
+def _resolve_file_window(raw_start: str | None, raw_end: str | None,
+                         path: str) -> tuple[int, int] | None:
+    """Valida START/END de un archivo. Devuelve (start_epoch, end_epoch) si usan el formato
+    absoluto; None si son relativos o no existen. Aborta si el formato es inválido."""
+    def fail(msg: str) -> None:
+        print(f"[ERROR] {path}: {msg}")
+        sys.exit(1)
+
+    def kind(value: str | None, name: str) -> str | None:
+        if value is None:
+            return None
+        if ABS_TS_RE.fullmatch(value):
+            return "abs"
+        if REL_TS_RE.fullmatch(value):
+            return "rel"
+        fail(f"{name}='{value}' inválido. Use relativo (-5m, 0s) o absoluto "
+             "AAAA-MM-DDThh:mm:ss.mmmZ (ej. 2026-11-27T05:55:00.000Z).")
+
+    ks, ke = kind(raw_start, "START"), kind(raw_end, "END")
+    if "abs" not in (ks, ke):
+        return None
+    if ks != ke:
+        fail("START y END deben usar el mismo formato (ambos absolutos o ambos relativos).")
+    start, end = _parse_abs_ts(raw_start), _parse_abs_ts(raw_end)
+    if start >= end:
+        fail(f"START ({raw_start}) debe ser anterior a END ({raw_end}).")
+    if end > int(time.time()):
+        fail(f"La ventana {raw_start} -> {raw_end} está en el futuro.")
+    return start, end
+
+
+def parse_query_file(path: str) -> tuple[str, list[str], int, int, tuple[int, int] | None]:
+    """Lee un archivo de query y devuelve
+    (query, log_groups, start_offset, end_offset, abs_window).
+    abs_window = (start_epoch, end_epoch) si el archivo usa fechas absolutas; si no, None
+    y rigen los offsets relativos."""
     with open(path, "r", encoding="utf-8") as fh:
         raw = fh.read()
+    abs_window = _resolve_file_window(*_source_start_end(raw), path)
     query, log_groups, start, end = parse_query_text(raw)
-    return query, log_groups, (-300 if start is None else start), (0 if end is None else end)
+    if abs_window:
+        return query, log_groups, 0, 0, abs_window
+    return query, log_groups, (-300 if start is None else start), (0 if end is None else end), None
+
 
 def run_query(query: str, log_groups: list[str], start_offset: int, end_offset: int,
-              ip_field: str = DEFAULT_IP_FIELD) -> list[str]:
+              ip_field: str = DEFAULT_IP_FIELD,
+              abs_window: tuple[int, int] | None = None) -> list[str]:
     """Ejecuta el query en CloudWatch Logs Insights y devuelve la lista de IPs."""
 
     session = boto3.Session(profile_name=AWS_PROFILE, region_name=AWS_REGION)
     client  = session.client("logs")
 
     now        = int(time.time())
-    start_time = now + start_offset   # start_offset es negativo
-    end_time   = now + end_offset
+    if abs_window:
+        start_time, end_time = abs_window
+    else:
+        start_time = now + start_offset   # start_offset es negativo
+        end_time   = now + end_offset
 
     print(f"[*] Iniciando query en CloudWatch Logs Insights...")
     print(f"    Perfil   : {AWS_PROFILE}")
     print(f"    Región   : {AWS_REGION}")
-    print(f"    Ventana  : últimos {abs(start_offset) // 60} minutos")
+    if abs_window:
+        print(f"    Ventana  : {_fmt_abs_ts(start_time)} -> {_fmt_abs_ts(end_time)} (UTC)")
+    else:
+        print(f"    Ventana  : últimos {abs(start_offset) // 60} minutos")
     print(f"    Campo IP : {ip_field}")
     for lg in log_groups:
         print(f"    LogGroup : {lg}")
@@ -221,6 +298,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
+    abs_window = None
     if args.saved_query:
         query, log_groups, q_start, q_end = get_saved_query(args.saved_query)
         if args.window:
@@ -230,10 +308,11 @@ def main() -> None:
             end_offset = 0 if q_end is None else q_end
         print(f"[*] Saved query '{args.saved_query}' obtenido de CloudWatch")
     else:
-        query, log_groups, start_offset, end_offset = parse_query_file(args.query_file)
+        query, log_groups, start_offset, end_offset, abs_window = parse_query_file(args.query_file)
         if args.window:
             start_offset = parse_window(args.window)
             end_offset = 0
+            abs_window = None
         print(f"[*] Query leído desde '{args.query_file}'")
 
     if args.log_group:
@@ -247,7 +326,7 @@ def main() -> None:
         print("[ERROR] No hay log groups definidos. Use --log-group para indicarlos.")
         sys.exit(1)
 
-    ips = run_query(query, log_groups, start_offset, end_offset, args.ip_field)
+    ips = run_query(query, log_groups, start_offset, end_offset, args.ip_field, abs_window)
 
     if not ips:
         print("[!] No se encontraron IPs. Se sobreescribirá ips.txt vacío.")
