@@ -41,10 +41,14 @@ def get_prefix(account: str) -> str:
 
 def main(dict_today: dict, account: str) -> dict:
     prefix = get_prefix(account)
-    dict_yesterday = get_s3_data(prefix)   
-    logging.info(f"Data for yesterday retrieved with {len(dict_yesterday['Controls'])} controls.")
+    dict_yesterday = get_s3_data(prefix)
     controls_today = dict_today.get('Controls', {})
     controls_yesterday = dict_yesterday.get('Controls', {})
+    if not controls_yesterday:
+        logging.warning(f"No se encontraron datos del día anterior para la cuenta {account}. "
+                        f"Todos los {len(controls_today)} controles de hoy se reportarán como nuevos.")
+    else:
+        logging.info(f"Data for yesterday retrieved with {len(controls_yesterday)} controls.")
     cambios = {}
     for control_id, info_today in controls_today.items():
         if control_id in controls_yesterday:
