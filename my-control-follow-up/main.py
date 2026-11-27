@@ -4,6 +4,9 @@
 import os
 import re
 import json
+import shutil
+import argparse
+from pathlib import Path
 import boto3
 import pandas as pd
 from datetime import datetime
@@ -38,12 +41,40 @@ BUCKET_NAME = get_required_env("BUCKET_NAME")
 
 S3_BASE_PATH = get_required_env("S3_BASE_PATH").strip("/")
 
-OUTPUT_FILE = (
-    f"securityhub_findings_"
-    f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+BASE_DIR = Path(__file__).resolve().parent
+
+REPORT_NAME = "securityhub_findings"
+
+NOW = datetime.now()
+
+TIMESTAMP = NOW.strftime("%Y%m%d_%H%M%S")
+
+# Archivos genericos en la raiz (se sobrescriben en cada ejecucion).
+OUTPUT_FILE = BASE_DIR / f"{REPORT_NAME}.txt"
+EXCEL_OUTPUT_FILE = BASE_DIR / f"{REPORT_NAME}.xlsx"
+
+# Copias historicas: securityhub_findings/AAAA/MM/<nombre>_<timestamp>.<ext>
+ARCHIVE_DIR = (
+    BASE_DIR / REPORT_NAME / NOW.strftime("%Y") / NOW.strftime("%m")
 )
 
-EXCEL_OUTPUT_FILE = OUTPUT_FILE.replace(".txt", ".xlsx")
+ARCHIVE_OUTPUT_FILE = ARCHIVE_DIR / f"{REPORT_NAME}_{TIMESTAMP}.txt"
+ARCHIVE_EXCEL_FILE = ARCHIVE_DIR / f"{REPORT_NAME}_{TIMESTAMP}.xlsx"
+
+
+def parse_args():
+
+    parser = argparse.ArgumentParser(
+        description="Reporte de hallazgos de Security Hub"
+    )
+
+    parser.add_argument(
+        "--excel",
+        action="store_true",
+        help="Genera tambien el archivo Excel (Hallazgos y Resumen)"
+    )
+
+    return parser.parse_args()
 
 # ============================================================
 # SESIONES AWS
@@ -367,6 +398,8 @@ def write_results(
 
 def main():
 
+    args = parse_args()
+
     print(
         "Cargando controles..."
     )
@@ -497,31 +530,39 @@ def main():
                 "Estado": "Con hallazgos" if total else "Sin hallazgos"
             })
 
-    columns = [
-        "Control", "Título", "AccountId",
-        "ResourceId", "Entorno", "Grupo"
-    ]
+    ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
 
-    with pd.ExcelWriter(
-        EXCEL_OUTPUT_FILE,
-        engine="openpyxl"
-    ) as writer:
+    shutil.copy2(OUTPUT_FILE, ARCHIVE_OUTPUT_FILE)
 
-        pd.DataFrame(
-            rows, columns=columns
-        ).to_excel(
-            writer,
-            sheet_name="Hallazgos",
-            index=False
-        )
+    if args.excel:
 
-        pd.DataFrame(
-            summary
-        ).to_excel(
-            writer,
-            sheet_name="Resumen",
-            index=False
-        )
+        columns = [
+            "Control", "Título", "AccountId",
+            "ResourceId", "Entorno", "Grupo"
+        ]
+
+        with pd.ExcelWriter(
+            EXCEL_OUTPUT_FILE,
+            engine="openpyxl"
+        ) as writer:
+
+            pd.DataFrame(
+                rows, columns=columns
+            ).to_excel(
+                writer,
+                sheet_name="Hallazgos",
+                index=False
+            )
+
+            pd.DataFrame(
+                summary
+            ).to_excel(
+                writer,
+                sheet_name="Resumen",
+                index=False
+            )
+
+        shutil.copy2(EXCEL_OUTPUT_FILE, ARCHIVE_EXCEL_FILE)
 
     print("\n")
     print("=" * 60)
@@ -530,9 +571,21 @@ def main():
         f"{OUTPUT_FILE}"
     )
     print(
-        f"Excel generado: "
-        f"{EXCEL_OUTPUT_FILE}"
+        f"Copia historica: "
+        f"{ARCHIVE_OUTPUT_FILE}"
     )
+
+    if args.excel:
+
+        print(
+            f"Excel generado: "
+            f"{EXCEL_OUTPUT_FILE}"
+        )
+
+        print(
+            f"Copia historica Excel: "
+            f"{ARCHIVE_EXCEL_FILE}"
+        )
     print("=" * 60)
 
 
