@@ -43,6 +43,8 @@ OUTPUT_FILE = (
     f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
 )
 
+EXCEL_OUTPUT_FILE = OUTPUT_FILE.replace(".txt", ".xlsx")
+
 # ============================================================
 # SESIONES AWS
 # ============================================================
@@ -263,7 +265,8 @@ def write_results(
     file_handle,
     control_id,
     title,
-    findings
+    findings,
+    rows=None
 ):
 
     header = (
@@ -331,6 +334,16 @@ def write_results(
             line + "\n"
         )
 
+        if rows is not None:
+            rows.append({
+                "Control": control_id,
+                "Título": title,
+                "AccountId": account_id,
+                "ResourceId": resource_id,
+                "Entorno": entorno,
+                "Grupo": grupo
+            })
+
         total += 1
 
     total_line = (
@@ -344,6 +357,8 @@ def write_results(
         total_line +
         "\n\n"
     )
+
+    return total
 
 
 # ============================================================
@@ -370,6 +385,9 @@ def main():
     control_catalog = (
         build_control_catalog()
     )
+
+    rows = []
+    summary = []
 
     with open(
         OUTPUT_FILE,
@@ -398,6 +416,13 @@ def main():
                     "No encontrado en JSON\n\n"
                 )
 
+                summary.append({
+                    "Control": control_id,
+                    "Título": title,
+                    "Total hallazgos": 0,
+                    "Estado": "No encontrado en JSON"
+                })
+
                 continue
 
             standard_arn = (
@@ -421,6 +446,13 @@ def main():
                 report.write(
                     "No fue posible extraer standard\n\n"
                 )
+
+                summary.append({
+                    "Control": control_id,
+                    "Título": title,
+                    "Total hallazgos": 0,
+                    "Estado": "No fue posible extraer standard"
+                })
 
                 continue
 
@@ -450,18 +482,56 @@ def main():
                         f"ERROR {profile}: {e}"
                     )
 
-            write_results(
+            total = write_results(
                 report,
                 control_id,
                 title,
-                merged_findings
+                merged_findings,
+                rows
             )
+
+            summary.append({
+                "Control": control_id,
+                "Título": title,
+                "Total hallazgos": total,
+                "Estado": "Con hallazgos" if total else "Sin hallazgos"
+            })
+
+    columns = [
+        "Control", "Título", "AccountId",
+        "ResourceId", "Entorno", "Grupo"
+    ]
+
+    with pd.ExcelWriter(
+        EXCEL_OUTPUT_FILE,
+        engine="openpyxl"
+    ) as writer:
+
+        pd.DataFrame(
+            rows, columns=columns
+        ).to_excel(
+            writer,
+            sheet_name="Hallazgos",
+            index=False
+        )
+
+        pd.DataFrame(
+            summary
+        ).to_excel(
+            writer,
+            sheet_name="Resumen",
+            index=False
+        )
 
     print("\n")
     print("=" * 60)
     print(
         f"Archivo generado: "
         f"{OUTPUT_FILE}"
+    )
+    print(
+        f"Excel generado: "
+        f"{EXCEL_OUTPUT_FILE}"
     )
     print("=" * 60)
 
