@@ -11,7 +11,12 @@ from pathlib import Path
 import boto3
 import pandas as pd
 from openpyxl import load_workbook
-from openpyxl.styles import Font
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.chart import BarChart, PieChart, Reference
+from openpyxl.chart.axis import ChartLines
+from openpyxl.chart.series import DataPoint
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.drawing.line import LineProperties
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
 from datetime import datetime, timedelta, timezone
@@ -71,6 +76,8 @@ LOOKBACK_DAYS = 7
 FINDINGS_SHEET = "Findings FollowUp"
 SUMMARY_SHEET = "Resumen FollowUp"
 OVERVIEW_SHEET = "SBL General"
+POSTURE_SHEET = "Postura de Seguridad"
+POSTURE_ACCOUNTS = ["VPC1", "VPC2"]
 
 
 def get_secops_output_dir():
@@ -828,6 +835,236 @@ def sync_control_ids(wb, documents):
     return ids
 
 
+# ============================================================
+# HOJA DE GRAFICOS (POSTURA DE SEGURIDAD)
+# ============================================================
+
+POSTURE_RESULTS = ["Failed", "No Data", "Passed"]
+POSTURE_SEVERITIES = ["Critical", "High", "Low", "Medium"]
+POSTURE_COLORS = {
+    "Failed": "FF0000",
+    "No Data": "2F9BD7",
+    "Passed": "33CC33"
+}
+
+HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
+SCORE_FILL = PatternFill("solid", fgColor="BDD7EE")
+TITLE_FILL = PatternFill("solid", fgColor="DDEBF7")
+THIN = Side(style="thin", color="1F4E78")
+
+
+def parse_score(value):
+    """'78%' -> 0.78; None si no es valido."""
+
+    try:
+        return float(str(value).strip().rstrip("%")) / 100
+    except (TypeError, ValueError):
+        return None
+
+
+def build_posture_sheet(wb, documents):
+    """
+    Crea (o recrea) la hoja de graficos despues de SBL General.
+    Los porcentajes son formulas sobre la tabla de SBL General
+    (Failed, No Data y Passed; Disabled no se considera). El score
+    se toma de General.SecurityScore del JSON de cada cuenta.
+    """
+
+    if OVERVIEW_SHEET not in wb.sheetnames:
+        print(f"No existe la hoja {OVERVIEW_SHEET}; no se crea {POSTURE_SHEET}")
+        return
+
+    overview = wb[OVERVIEW_SHEET]
+    table = find_table(overview).displayName
+
+    if POSTURE_SHEET in wb.sheetnames:
+        del wb[POSTURE_SHEET]
+
+    ws = wb.create_sheet(
+        POSTURE_SHEET,
+        index=wb.sheetnames.index(OVERVIEW_SHEET) + 1
+    )
+
+    ws.sheet_view.showGridLines = False
+
+    widths = {"A": 14, "B": 22}
+    for col, width in widths.items():
+        ws.column_dimensions[col].width = width
+    for col in range(3, 18):
+        ws.column_dimensions[get_column_letter(col)].width = 10
+    for col, width in {"R": 4, "S": 12, "T": 11, "U": 11, "V": 11}.items():
+        ws.column_dimensions[col].width = width
+
+    ws.merge_cells("A1:V1")
+    ws["A1"] = "Postura de Seguridad"
+    ws["A1"].font = Font(size=16)
+    ws["A1"].alignment = Alignment(horizontal="center")
+
+    block_height = 18
+    start = 3
+
+    for account in POSTURE_ACCOUNTS:
+
+        result_col = f"{table}[Result {account}]"
+        severity_col = f"{table}[Severity]"
+
+        # Titulo del bloque
+        ws.merge_cells(start_row=start, start_column=1, end_row=start, end_column=22)
+        title = ws.cell(row=start, column=1, value=account)
+        title.font = Font(bold=True, size=12)
+        title.alignment = Alignment(horizontal="center")
+        title.fill = TITLE_FILL
+        title.border = Border(bottom=THIN)
+
+        # Tabla de resultados
+        top = start + 1
+        total_expr = "+".join(
+            f'COUNTIFS({result_col},"{r}")' for r in POSTURE_RESULTS
+        )
+
+        for col, text in enumerate(["Resultado", f"% Result {account}"], start=1):
+            cell = ws.cell(row=top, column=col, value=text)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = HEADER_FILL
+
+        for offset, result in enumerate(POSTURE_RESULTS, start=1):
+            ws.cell(row=top + offset, column=1, value=result)
+            cell = ws.cell(
+                row=top + offset,
+                column=2,
+                value=f'=IFERROR(COUNTIFS({result_col},"{result}")/({total_expr}),0)'
+            )
+            cell.number_format = "0.00%"
+
+        total_row = top + len(POSTURE_RESULTS) + 1
+        ws.cell(row=total_row, column=1, value="Total general").font = Font(bold=True)
+        total = ws.cell(
+            row=total_row,
+            column=2,
+            value=f"=SUM(B{top + 1}:B{total_row - 1})"
+        )
+        total.number_format = "0.00%"
+        total.font = Font(bold=True)
+        for col in (1, 2):
+            ws.cell(row=total_row, column=col).border = Border(top=THIN)
+
+        # Score desde el JSON
+        score_top = total_row + 2
+        ws.merge_cells(start_row=score_top, start_column=1, end_row=score_top, end_column=2)
+        header = ws.cell(row=score_top, column=1, value=f"SCORE {account}")
+        header.font = Font(bold=True)
+        header.fill = SCORE_FILL
+        header.alignment = Alignment(horizontal="center")
+
+        score = parse_score(
+            documents.get(account, {}).get("General", {}).get("SecurityScore")
+        )
+
+        ws.merge_cells(
+            start_row=score_top + 1, start_column=1,
+            end_row=score_top + 7, end_column=2
+        )
+        score_cell = ws.cell(
+            row=score_top + 1,
+            column=1,
+            value=score if score is not None else "N/A"
+        )
+        score_cell.number_format = "0%"
+        score_cell.font = Font(size=22)
+        score_cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        # Tabla por severidad (porcentaje sobre el total del bloque)
+        sev_top = top
+        sev_first_col = 19  # S
+
+        ws.cell(row=sev_top, column=sev_first_col, value="Severity")
+        for i, result in enumerate(POSTURE_RESULTS, start=1):
+            ws.cell(row=sev_top, column=sev_first_col + i, value=result)
+        for col in range(sev_first_col, sev_first_col + len(POSTURE_RESULTS) + 1):
+            cell = ws.cell(row=sev_top, column=col)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = HEADER_FILL
+
+        for r_off, severity in enumerate(POSTURE_SEVERITIES, start=1):
+            ws.cell(row=sev_top + r_off, column=sev_first_col, value=severity)
+            for c_off, result in enumerate(POSTURE_RESULTS, start=1):
+                cell = ws.cell(
+                    row=sev_top + r_off,
+                    column=sev_first_col + c_off,
+                    value=(
+                        f'=IFERROR(COUNTIFS({result_col},"{result}",'
+                        f'{severity_col},"{severity}")/({total_expr}),0)'
+                    )
+                )
+                cell.number_format = "0.00%"
+
+        # Grafico de torta
+        pie = PieChart()
+        pie.title = f"Postura Seguridad {account}"
+        pie.add_data(
+            Reference(ws, min_col=2, min_row=top, max_row=top + len(POSTURE_RESULTS)),
+            titles_from_data=True
+        )
+        pie.set_categories(
+            Reference(ws, min_col=1, min_row=top + 1, max_row=top + len(POSTURE_RESULTS))
+        )
+        series = pie.series[0]
+        for idx, result in enumerate(POSTURE_RESULTS):
+            point = DataPoint(idx=idx)
+            point.graphicalProperties.solidFill = POSTURE_COLORS[result]
+            point.graphicalProperties.line.solidFill = "FFFFFF"
+            series.dPt.append(point)
+        pie.title.overlay = False
+        pie.legend.position = "r"
+        pie.width = 12
+        pie.height = 8
+        ws.add_chart(pie, f"C{top}")
+
+        # Grafico de barras horizontales por severidad
+        bar = BarChart()
+        bar.type = "bar"
+        bar.grouping = "clustered"
+        bar.title = "Controls Result by Severity"
+        bar.add_data(
+            Reference(
+                ws,
+                min_col=sev_first_col + 1,
+                max_col=sev_first_col + len(POSTURE_RESULTS),
+                min_row=sev_top,
+                max_row=sev_top + len(POSTURE_SEVERITIES)
+            ),
+            titles_from_data=True
+        )
+        bar.set_categories(
+            Reference(
+                ws,
+                min_col=sev_first_col,
+                min_row=sev_top + 1,
+                max_row=sev_top + len(POSTURE_SEVERITIES)
+            )
+        )
+        for series, result in zip(bar.series, POSTURE_RESULTS):
+            series.graphicalProperties.solidFill = POSTURE_COLORS[result]
+            series.graphicalProperties.line.solidFill = POSTURE_COLORS[result]
+        bar.y_axis.numFmt = "0%"
+        bar.title.overlay = False
+        bar.y_axis.majorGridlines = ChartLines()
+        bar.y_axis.majorGridlines.spPr = GraphicalProperties(
+            ln=LineProperties(solidFill="D9D9D9")
+        )
+        # Critical arriba, Medium abajo.
+        bar.x_axis.scaling.orientation = "maxMin"
+        bar.y_axis.crosses = "max"  # eje de porcentajes abajo
+        bar.x_axis.delete = False
+        bar.y_axis.delete = False
+        bar.legend.position = "r"
+        bar.width = 15
+        bar.height = 8
+        ws.add_chart(bar, f"J{top}")
+
+        start += block_height
+
+
 def write_table_sheet(wb, name, rows, columns):
     """
     Reemplaza los datos de una hoja conservando su posicion, encabezado
@@ -909,6 +1146,8 @@ def generate_secops_excel(documents, rows, summary):
         )
 
         print(f"Hoja {account}: {updated} controles actualizados desde JSON")
+
+    build_posture_sheet(wb, documents)
 
     write_table_sheet(
         wb,
