@@ -5,11 +5,16 @@ import os
 import re
 import json
 import shutil
+from copy import copy
 import argparse
 from pathlib import Path
 import boto3
 import pandas as pd
-from datetime import datetime
+from openpyxl import load_workbook
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.cell import range_boundaries
+from datetime import datetime, timedelta, timezone
 from botocore.config import Config
 
 # ============================================================
@@ -49,17 +54,34 @@ NOW = datetime.now()
 
 TIMESTAMP = NOW.strftime("%Y%m%d_%H%M%S")
 
-# Archivos genericos en la raiz (se sobrescriben en cada ejecucion).
+# Archivo generico en la raiz (se sobrescribe en cada ejecucion).
 OUTPUT_FILE = BASE_DIR / f"{REPORT_NAME}.txt"
-EXCEL_OUTPUT_FILE = BASE_DIR / f"{REPORT_NAME}.xlsx"
 
-# Copias historicas: securityhub_findings/AAAA/MM/<nombre>_<timestamp>.<ext>
+# Copia historica: securityhub_findings/AAAA/MM/<nombre>_<timestamp>.txt
 ARCHIVE_DIR = (
     BASE_DIR / REPORT_NAME / NOW.strftime("%Y") / NOW.strftime("%m")
 )
 
 ARCHIVE_OUTPUT_FILE = ARCHIVE_DIR / f"{REPORT_NAME}_{TIMESTAMP}.txt"
-ARCHIVE_EXCEL_FILE = ARCHIVE_DIR / f"{REPORT_NAME}_{TIMESTAMP}.xlsx"
+
+# Reporte SecOps (Excel). Cuentas con JSON en el bucket y su hoja en el Excel.
+SECOPS_PREFIX = "SecurityHub - SecOps - "
+SECOPS_ACCOUNTS = ["VPC1", "VPC2", "Security"]
+LOOKBACK_DAYS = 7
+FINDINGS_SHEET = "Findings FollowUp"
+SUMMARY_SHEET = "Resumen FollowUp"
+OVERVIEW_SHEET = "SBL General"
+
+
+def get_secops_output_dir():
+    """Carpeta destino en OneDrive (SECOPS_REPORT_DIR o OneDrive\\Report SecurityHub)."""
+
+    custom = os.environ.get("SECOPS_REPORT_DIR", "").strip()
+
+    if custom:
+        return Path(custom)
+
+    return Path(get_required_env("OneDrive")) / "Report SecurityHub"
 
 
 def parse_args():
@@ -71,7 +93,7 @@ def parse_args():
     parser.add_argument(
         "--excel",
         action="store_true",
-        help="Genera tambien el archivo Excel (Hallazgos y Resumen)"
+        help="Actualiza el Excel SecOps con los datos mas recientes y lo guarda en OneDrive"
     )
 
     return parser.parse_args()
@@ -128,18 +150,65 @@ def load_controls():
 # S3
 # ============================================================
 
+JSON_NAME_RE = re.compile(
+    r"control_status_(?P<account>[A-Za-z0-9]+)_"
+    r"(?P<date>\d{8})_(?P<time>\d{6})\.json$"
+)
+
+
 def get_latest_json_files():
+    """Ultimo JSON de cada cuenta en el bucket (fechas del bucket en UTC)."""
 
-    # Archivo fijo para pruebas.
-    test_filename = "control_status_VPC1_20260901_120555.json"
-    test_key = f"{S3_BASE_PATH}/2026/09/01/{test_filename}"
+    latest = {}
 
-    return {
-        "VPC1": {
-            "time": "120555",
-            "key": test_key
-        }
-    }
+    today = datetime.now(timezone.utc)
+
+    for offset in range(LOOKBACK_DAYS + 1):
+
+        day = today - timedelta(days=offset)
+
+        prefix = f"{S3_BASE_PATH}/{day:%Y/%m/%d}/"
+
+        paginator = s3_client.get_paginator("list_objects_v2")
+
+        for page in paginator.paginate(
+            Bucket=BUCKET_NAME,
+            Prefix=prefix
+        ):
+            for obj in page.get("Contents", []):
+
+                match = JSON_NAME_RE.search(obj["Key"])
+
+                if not match:
+                    continue
+
+                account = next(
+                    (
+                        a for a in SECOPS_ACCOUNTS
+                        if a.lower() == match.group("account").lower()
+                    ),
+                    None
+                )
+
+                if not account:
+                    continue
+
+                stamp = match.group("date") + match.group("time")
+
+                if account not in latest or stamp > latest[account]["stamp"]:
+                    latest[account] = {
+                        "stamp": stamp,
+                        "time": match.group("time"),
+                        "key": obj["Key"]
+                    }
+
+        # Se recorre hacia atras hasta encontrar todas las cuentas
+        # o agotar LOOKBACK_DAYS (Security puede no existir en el bucket).
+        if all(a in latest for a in SECOPS_ACCOUNTS):
+            break
+
+    return {a: latest[a] for a in SECOPS_ACCOUNTS if a in latest}
+
 
 def load_json_from_s3(key):
 
@@ -167,11 +236,9 @@ def extract_standard_name(arn):
     return arn.split(marker)[1]
 
 
-def build_control_catalog():
+def load_documents(latest_files):
 
-    latest_files = get_latest_json_files()
-
-    catalog = {}
+    documents = {}
 
     for account, data in latest_files.items():
 
@@ -180,9 +247,18 @@ def build_control_catalog():
             f"{data['key']}"
         )
 
-        document = load_json_from_s3(
+        documents[account] = load_json_from_s3(
             data["key"]
         )
+
+    return documents
+
+
+def build_control_catalog(documents):
+
+    catalog = {}
+
+    for account, document in documents.items():
 
         controls = document.get(
             "Controls",
@@ -393,6 +469,480 @@ def write_results(
 
 
 # ============================================================
+# EXCEL SECOPS
+# ============================================================
+
+def latest_secops_base_file():
+    """Excel base local (carpeta del script) con la fecha ddmmyyyy mas reciente."""
+
+    candidates = []
+
+    for path in BASE_DIR.glob(f"{SECOPS_PREFIX}*.xlsx"):
+
+        stamp = path.stem[len(SECOPS_PREFIX):]
+
+        try:
+            candidates.append(
+                (datetime.strptime(stamp, "%d%m%Y"), path)
+            )
+        except ValueError:
+            continue
+
+    if not candidates:
+        raise SystemExit(
+            f"No se encontro Excel base '{SECOPS_PREFIX}ddmmyyyy.xlsx' en {BASE_DIR}"
+        )
+
+    return max(candidates)[1]
+
+
+def control_row_values(control):
+    """Control Status, Failed y Passed a partir del JSON."""
+
+    results = control.get("results")
+
+    if control.get("status", "").upper() == "DISABLED":
+        return "Disabled", 0, 0
+
+    if not results:
+        return "No Data", 0, 0
+
+    status = str(
+        results.get("ComplianceStatus", "No Data")
+    ).strip()
+
+    return (
+        status.title() if status else "No Data",
+        results.get("failed", 0),
+        results.get("passed", 0)
+    )
+
+
+def find_table(ws):
+
+    table = next(iter(ws.tables.values()), None)
+
+    if table is None:
+        raise SystemExit(f"La hoja {ws.title} no tiene una tabla de Excel")
+
+    return table
+
+
+def sheet_headers(ws, row=1):
+
+    return {
+        cell.value: cell.column
+        for cell in ws[row]
+        if cell.value
+    }
+
+
+def table_ids(ws):
+    """IDs de la tabla de una hoja, en orden y sin duplicados."""
+
+    table = find_table(ws)
+
+    _, min_row, _, max_row = range_boundaries(table.ref)
+
+    col_id = sheet_headers(ws, min_row)["ID"]
+
+    ids = []
+
+    for row in range(min_row + 1, max_row + 1):
+
+        value = ws.cell(row=row, column=col_id).value
+
+        if value is not None and str(value).strip() not in ids:
+            ids.append(str(value).strip())
+
+    return ids
+
+
+def normalize_table_sheet(ws, ids, build_new_row, transform=None):
+    """
+    Reescribe la tabla de la hoja para que tenga exactamente los IDs
+    indicados, en ese orden y sin duplicados. Las filas existentes se
+    conservan tal cual (primera aparicion); las faltantes se crean con
+    build_new_row(id) usando el formato de la primera fila de datos.
+    transform(values) permite ajustar los valores de cada fila.
+    Devuelve (duplicados_eliminados, agregados).
+    """
+
+    table = find_table(ws)
+
+    min_col, min_row, max_col, max_row = range_boundaries(table.ref)
+
+    columns = range(min_col, max_col + 1)
+
+    col_id = sheet_headers(ws, min_row)["ID"]
+
+    template_styles = [
+        copy(ws.cell(row=min_row + 1, column=c)._style)
+        for c in columns
+    ]
+
+    existing = {}
+    duplicates = 0
+
+    for row in range(min_row + 1, max_row + 1):
+
+        value = ws.cell(row=row, column=col_id).value
+
+        if value is None:
+            continue
+
+        key = str(value).strip()
+
+        if key in existing:
+            duplicates += 1
+            continue
+
+        existing[key] = [
+            (
+                ws.cell(row=row, column=c).value,
+                copy(ws.cell(row=row, column=c)._style)
+            )
+            for c in columns
+        ]
+
+    data = []
+    added = 0
+
+    for control_id in ids:
+
+        if control_id in existing:
+            row_cells = existing[control_id]
+        else:
+            row_cells = list(
+                zip(build_new_row(control_id), template_styles)
+            )
+            added += 1
+
+        if transform:
+            values = transform([v for v, _ in row_cells])
+            row_cells = [
+                (v, s) for v, (_, s) in zip(values, row_cells)
+            ]
+
+        data.append(row_cells)
+
+    last_row = min_row + len(data)
+
+    # Limpia el area anterior y escribe las filas normalizadas.
+    for row in range(min_row + 1, max(max_row, last_row) + 1):
+        for c in columns:
+            ws.cell(row=row, column=c).value = None
+
+    for offset, row_cells in enumerate(data, start=1):
+        for c, (value, style) in zip(columns, row_cells):
+            cell = ws.cell(row=min_row + offset, column=c)
+            cell.value = value
+            cell._style = style
+
+    table.ref = (
+        f"{get_column_letter(min_col)}{min_row}:"
+        f"{get_column_letter(max_col)}{last_row}"
+    )
+
+    if table.autoFilter:
+        table.autoFilter.ref = table.ref
+
+    return duplicates, added
+
+
+def template_row(ws):
+    """Valores de la primera fila de datos de la tabla (formulas incluidas)."""
+
+    table = find_table(ws)
+
+    min_col, min_row, max_col, _ = range_boundaries(table.ref)
+
+    return [
+        ws.cell(row=min_row + 1, column=c).value
+        for c in range(min_col, max_col + 1)
+    ]
+
+
+def wrap_iferror(value):
+    """Envuelve una formula en IFERROR (SI.ERROR) con resultado "N/A"."""
+
+    if not isinstance(value, str) or not value.startswith("="):
+        return value
+
+    if value.upper().startswith("=IFERROR("):
+        return value
+
+    return f'=IFERROR({value[1:]},"N/A")'
+
+
+def update_account_sheet(ws, controls):
+    """Actualiza Control Status, Failed y Passed desde el JSON."""
+
+    table = find_table(ws)
+
+    _, min_row, _, max_row = range_boundaries(table.ref)
+
+    headers = sheet_headers(ws, min_row)
+
+    updated = 0
+
+    for row in range(min_row + 1, max_row + 1):
+
+        control_id = ws.cell(row=row, column=headers["ID"]).value
+
+        control = controls.get(str(control_id).strip())
+
+        if not control:
+            continue
+
+        status, failed, passed = control_row_values(control)
+
+        ws.cell(row=row, column=headers["Control Status"], value=status)
+        ws.cell(row=row, column=headers["Failed checks"], value=failed)
+        ws.cell(row=row, column=headers["Passed checks"], value=passed)
+
+        updated += 1
+
+    return updated
+
+
+def collect_control_info(wb, documents):
+    """Title y Severity por ID, desde los JSON y las hojas de cuentas."""
+
+    info = {}
+
+    for document in documents.values():
+        for control_id, control in document.get("Controls", {}).items():
+            info.setdefault(control_id, {
+                "Title": control.get("title"),
+                "Severity": str(control.get("severity", "")).title()
+            })
+
+    for account in SECOPS_ACCOUNTS:
+
+        if account not in wb.sheetnames:
+            continue
+
+        ws = wb[account]
+
+        table = find_table(ws)
+
+        _, min_row, _, max_row = range_boundaries(table.ref)
+
+        headers = sheet_headers(ws, min_row)
+
+        for row in range(min_row + 1, max_row + 1):
+
+            control_id = ws.cell(row=row, column=headers["ID"]).value
+
+            if control_id is None:
+                continue
+
+            info.setdefault(str(control_id).strip(), {
+                "Title": ws.cell(row=row, column=headers["Title"]).value,
+                "Severity": ws.cell(row=row, column=headers["Severity"]).value
+            })
+
+    return info
+
+
+def sync_control_ids(wb, documents):
+    """
+    Deja el mismo listado de IDs (sin duplicados) en las hojas de cuentas
+    y en SBL General: union de los IDs de las hojas y de los JSON.
+    """
+
+    ids = []
+
+    for account in SECOPS_ACCOUNTS:
+        if account in wb.sheetnames:
+            ids.extend(i for i in table_ids(wb[account]) if i not in ids)
+
+    for document in documents.values():
+        ids.extend(
+            i for i in document.get("Controls", {}) if i not in ids
+        )
+
+    info = collect_control_info(wb, documents)
+
+    for account in SECOPS_ACCOUNTS:
+
+        if account not in wb.sheetnames:
+            continue
+
+        ws = wb[account]
+
+        headers = list(sheet_headers(ws).keys())
+
+        template = dict(zip(headers, template_row(ws)))
+
+        def build_account_row(control_id, headers=headers, template=template):
+
+            values = {
+                "ID": control_id,
+                "Title": info.get(control_id, {}).get("Title"),
+                "Control Status": "No Data",
+                "Severity": info.get(control_id, {}).get("Severity"),
+                "Failed checks": 0,
+                "Passed checks": 0,
+                "Cloud provider": "AWS",
+                "Total checks": template.get("Total checks")
+            }
+
+            return [values.get(h) for h in headers]
+
+        duplicates, added = normalize_table_sheet(
+            ws, ids, build_account_row
+        )
+
+        print(
+            f"Hoja {account}: {duplicates} duplicados eliminados, "
+            f"{added} controles agregados"
+        )
+
+    if OVERVIEW_SHEET in wb.sheetnames:
+
+        ws = wb[OVERVIEW_SHEET]
+
+        template = template_row(ws)
+
+        col_id = list(sheet_headers(ws).keys()).index("ID")
+
+        def build_overview_row(control_id):
+            values = list(template)
+            values[col_id] = control_id
+            return values
+
+        def wrap_row(values):
+            return [wrap_iferror(v) for v in values]
+
+        duplicates, added = normalize_table_sheet(
+            ws, ids, build_overview_row, transform=wrap_row
+        )
+
+        print(
+            f"Hoja {OVERVIEW_SHEET}: {duplicates} duplicados eliminados, "
+            f"{added} controles agregados"
+        )
+
+    return ids
+
+
+def write_table_sheet(wb, name, rows, columns):
+    """
+    Reemplaza los datos de una hoja conservando su posicion, encabezado
+    y formato de columnas; si no existe, la crea al final.
+    """
+
+    if name in wb.sheetnames:
+
+        ws = wb[name]
+
+        data_styles = [
+            copy(ws.cell(row=2, column=c)._style)
+            for c in range(1, len(columns) + 1)
+        ] if ws.max_row >= 2 else None
+
+        if ws.max_row >= 2:
+            ws.delete_rows(2, ws.max_row - 1)
+
+        for idx, column in enumerate(columns, start=1):
+            ws.cell(row=1, column=idx, value=column)
+
+        new_sheet = False
+
+    else:
+
+        ws = wb.create_sheet(name)
+
+        ws.append(columns)
+
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+
+        data_styles = None
+        new_sheet = True
+
+    for offset, row in enumerate(rows, start=2):
+        for idx, column in enumerate(columns, start=1):
+            cell = ws.cell(row=offset, column=idx, value=row.get(column))
+            if data_styles:
+                cell._style = copy(data_styles[idx - 1])
+
+    ws.auto_filter.ref = (
+        f"A1:{get_column_letter(len(columns))}{max(len(rows) + 1, 1)}"
+    )
+
+    if new_sheet:
+
+        ws.freeze_panes = "A2"
+
+        for idx, column in enumerate(columns, start=1):
+
+            width = max(
+                [len(str(column))] +
+                [len(str(r.get(column, ""))) for r in rows[:500]]
+            )
+
+            ws.column_dimensions[get_column_letter(idx)].width = min(width + 2, 70)
+
+
+def generate_secops_excel(documents, rows, summary):
+
+    base_file = latest_secops_base_file()
+
+    print(f"Excel base: {base_file.name}")
+
+    wb = load_workbook(base_file)
+
+    sync_control_ids(wb, documents)
+
+    for account, document in documents.items():
+
+        if account not in wb.sheetnames:
+            print(f"Hoja {account} no existe en el Excel base, se omite")
+            continue
+
+        updated = update_account_sheet(
+            wb[account],
+            document.get("Controls", {})
+        )
+
+        print(f"Hoja {account}: {updated} controles actualizados desde JSON")
+
+    write_table_sheet(
+        wb,
+        FINDINGS_SHEET,
+        rows,
+        ["Control", "Título", "AccountId", "ResourceId", "Entorno", "Grupo"]
+    )
+
+    write_table_sheet(
+        wb,
+        SUMMARY_SHEET,
+        summary,
+        ["Control", "Título", "Total hallazgos", "Estado"]
+    )
+
+    # Total checks y SBL General son formulas: Excel las recalcula al abrir.
+    wb.calculation.fullCalcOnLoad = True
+
+    output = (
+        get_secops_output_dir() /
+        f"{SECOPS_PREFIX}{datetime.now():%d%m%Y}.xlsx"
+    )
+
+    try:
+        wb.save(output)
+    except PermissionError:
+        raise SystemExit(
+            f"No se pudo guardar {output}: el archivo esta abierto o sin permisos"
+        )
+
+    return output
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -415,8 +965,18 @@ def main():
         "Construyendo catálogo..."
     )
 
+    latest_files = get_latest_json_files()
+
+    if not latest_files:
+        raise SystemExit(
+            "No se encontraron JSON en el bucket "
+            f"(ultimos {LOOKBACK_DAYS} dias)"
+        )
+
+    documents = load_documents(latest_files)
+
     control_catalog = (
-        build_control_catalog()
+        build_control_catalog(documents)
     )
 
     rows = []
@@ -534,35 +1094,12 @@ def main():
 
     shutil.copy2(OUTPUT_FILE, ARCHIVE_OUTPUT_FILE)
 
+    secops_output = None
+
     if args.excel:
-
-        columns = [
-            "Control", "Título", "AccountId",
-            "ResourceId", "Entorno", "Grupo"
-        ]
-
-        with pd.ExcelWriter(
-            EXCEL_OUTPUT_FILE,
-            engine="openpyxl"
-        ) as writer:
-
-            pd.DataFrame(
-                rows, columns=columns
-            ).to_excel(
-                writer,
-                sheet_name="Hallazgos",
-                index=False
-            )
-
-            pd.DataFrame(
-                summary
-            ).to_excel(
-                writer,
-                sheet_name="Resumen",
-                index=False
-            )
-
-        shutil.copy2(EXCEL_OUTPUT_FILE, ARCHIVE_EXCEL_FILE)
+        secops_output = generate_secops_excel(
+            documents, rows, summary
+        )
 
     print("\n")
     print("=" * 60)
@@ -575,17 +1112,12 @@ def main():
         f"{ARCHIVE_OUTPUT_FILE}"
     )
 
-    if args.excel:
-
+    if secops_output:
         print(
-            f"Excel generado: "
-            f"{EXCEL_OUTPUT_FILE}"
+            f"Excel SecOps: "
+            f"{secops_output}"
         )
 
-        print(
-            f"Copia historica Excel: "
-            f"{ARCHIVE_EXCEL_FILE}"
-        )
     print("=" * 60)
 
 
