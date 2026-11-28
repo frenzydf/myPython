@@ -5,6 +5,7 @@ import os
 import re
 import json
 import shutil
+import tempfile
 from copy import copy
 import argparse
 from pathlib import Path
@@ -1171,12 +1172,37 @@ def generate_secops_excel(documents, rows, summary):
         f"{SECOPS_PREFIX}{datetime.now():%d%m%Y}.xlsx"
     )
 
+    # Se genera primero en un temporal local para no borrar el archivo
+    # de OneDrive si la generacion falla.
+    fd, temp_name = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    temp_file = Path(temp_name)
+
     try:
-        wb.save(output)
-    except PermissionError:
-        raise SystemExit(
-            f"No se pudo guardar {output}: el archivo esta abierto o sin permisos"
-        )
+        wb.save(temp_file)
+
+        # OneDrive no sincroniza bien un archivo sobrescrito:
+        # si ya existe, se elimina antes de dejar la version nueva.
+        if output.exists():
+            try:
+                output.unlink()
+            except PermissionError:
+                raise SystemExit(
+                    f"No se pudo eliminar {output}: "
+                    "el archivo esta abierto o sin permisos"
+                )
+            print(f"Archivo existente eliminado: {output}")
+
+        try:
+            shutil.move(str(temp_file), output)
+        except PermissionError:
+            raise SystemExit(
+                f"No se pudo guardar {output}: sin permisos en la carpeta"
+            )
+
+    finally:
+        if temp_file.exists():
+            temp_file.unlink()
 
     return output
 
