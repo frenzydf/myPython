@@ -28,7 +28,7 @@ def get_control_findings(securityhub, control_id: str, standard: str, title: str
         #if no_data>=1: control_result='NoData' #There is no way to know if the result is nodata
         if count_warning >=1:control_result='Unknown'
         elif count_failed >=1: control_result='Failed'
-        elif count_failed ==0:control_result='Passed'
+        elif count_passed >=1:control_result='Passed'
         else:control_result='No Data'
         result = {"ComplianceStatus": control_result,"passed": count_passed, "failed": count_failed, "warning": count_warning, "no_data": no_data}
         logging.info(f"{control_id};{title};{control_result};{count_failed};{count_warning};{no_data};{count_passed}")
@@ -65,7 +65,7 @@ def process_all_control(securityhub, security_controls_dict: dict, account: str)
         else:logging.info(f"{control_id};{data.get('title')};Disabled;0;0;0;0")
     logging.info(f"PASSED: {controls_passed} FAILED: {controls_failed} WARNINGS: {controls_warning} NO DATA: {controls_nodata}")
     total_controls=controls_passed+controls_failed+controls_warning
-    general_data = {"TotalPassed":controls_passed,"TotalFailed":controls_failed,"TotalUnknown":controls_warning,"TotalControls":total_controls}
+    general_data = {"TotalPassed":controls_passed,"TotalFailed":controls_failed,"TotalUnknown":controls_warning,"TotalNoData":controls_nodata,"TotalControls":total_controls}
     security_controls_dict['General'].update(general_data)
     if total_controls>0:score=(controls_passed/total_controls)*100
     score_prc=f"{score:.0f}%"
