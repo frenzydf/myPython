@@ -1,5 +1,7 @@
 # main.py
 
+import os
+import sys
 import obtener_sg_fallidos
 import mapear_ec2
 import mapear_otros
@@ -11,10 +13,20 @@ import sg_critical_ports
 # ==============================================================================
 AWS_REGION_TO_USE = "us-east-1" 
 
+def validar_variables_entorno():
+    requeridas = ["AccountId_1", "AccountId_2"]
+    faltantes = [v for v in requeridas if not os.environ.get(v, "").strip()]
+    if faltantes:
+        print("❌ ERROR: faltan variables de entorno obligatorias o están vacías: " + ", ".join(faltantes) + ".")
+        print("   Defínalas con el ID de cuenta de vpc1 (AccountId_1) y vpc2 (AccountId_2) antes de ejecutar.")
+        sys.exit(1)
+
 def main():
+    validar_variables_entorno()
     print("==================================================")
     print("🚀 INICIANDO AUDITORÍA UNIFICADA DE SG FALLIDOS")
     print("==================================================")
+    os.makedirs("output", exist_ok=True)
     # 1. OBTENER DATOS MAESTROS Y TAGS DE SG
     # La función de obtención ahora hace el mapeo internamente
     sg_fallidos_data = obtener_sg_fallidos.obtener_sg_fallidos(AWS_REGION_TO_USE)

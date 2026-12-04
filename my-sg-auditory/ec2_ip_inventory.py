@@ -57,7 +57,7 @@ def listar_todas_las_ips():
                 for reservation in page['Reservations']:
                     for instance in reservation['Instances']:
                         instance_id = instance['InstanceId']
-                        public_ip = instance.get('PublicIpAddress', 'NO')
+                        public_ip = instance.get('PublicIpAddress', 'N/A')
                         status = "Pública" if public_ip != 'N/A' else "Privada"
                         print(f"{instance_id}, {account}, {status}, {public_ip}")
         except Exception as e:
