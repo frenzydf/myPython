@@ -11,7 +11,7 @@ import argparse
 from pathlib import Path
 import boto3
 import pandas as pd
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.chart import BarChart, PieChart, Reference
 from openpyxl.chart.axis import ChartLines
@@ -102,6 +102,12 @@ def parse_args():
         "--excel",
         action="store_true",
         help="Actualiza el Excel SecOps con los datos mas recientes y lo guarda en OneDrive"
+    )
+
+    parser.add_argument(
+        "--critical-high",
+        action="store_true",
+        help="Genera un libro nuevo con los hallazgos Critical/High por cuenta"
     )
 
     return parser.parse_args()
@@ -481,27 +487,32 @@ def write_results(
 # ============================================================
 
 def latest_secops_base_file():
-    """Excel base local (carpeta del script) con la fecha ddmmyyyy mas reciente."""
+    """
+    Excel base local (carpeta del script) mas reciente. Acepta los nombres
+    'ddmmyyyy' y 'ddmmyyyy_HHMM' (con o sin sufijo ' (n)').
+    """
 
     candidates = []
 
     for path in BASE_DIR.glob(f"{SECOPS_PREFIX}*.xlsx"):
 
-        stamp = path.stem[len(SECOPS_PREFIX):]
+        stamp = re.sub(r"\s*\(\d+\)$", "", path.stem[len(SECOPS_PREFIX):])
 
-        try:
-            candidates.append(
-                (datetime.strptime(stamp, "%d%m%Y"), path)
-            )
-        except ValueError:
-            continue
+        for fmt in ("%d%m%Y_%H%M", "%d%m%Y"):
+            try:
+                candidates.append(
+                    (datetime.strptime(stamp, fmt), path.stat().st_mtime, path)
+                )
+                break
+            except ValueError:
+                continue
 
     if not candidates:
         raise SystemExit(
-            f"No se encontro Excel base '{SECOPS_PREFIX}ddmmyyyy.xlsx' en {BASE_DIR}"
+            f"No se encontro Excel base '{SECOPS_PREFIX}ddmmyyyy[_HHMM].xlsx' en {BASE_DIR}"
         )
 
-    return max(candidates)[1]
+    return max(candidates)[2]
 
 
 def control_row_values(control):
@@ -1125,7 +1136,364 @@ def write_table_sheet(wb, name, rows, columns):
             ws.column_dimensions[get_column_letter(idx)].width = min(width + 2, 70)
 
 
-def generate_secops_excel(documents, rows, summary):
+def report_filename(prefix):
+    """Nombre con fecha y hora local de la ejecucion: <prefijo>ddmmyyyy_HHMM.xlsx"""
+
+    return f"{prefix}{NOW:%d%m%Y_%H%M}.xlsx"
+
+
+def save_to_report_dir(wb, filename):
+    """
+    Guarda el libro en la carpeta de reportes (OneDrive). Nunca modifica
+    archivos existentes: si el nombre ya existe (misma fecha y minuto),
+    agrega un sufijo ' (2)', ' (3)', ...
+    """
+
+    folder = get_secops_output_dir()
+    output = folder / filename
+    counter = 2
+
+    while output.exists():
+        output = folder / f"{Path(filename).stem} ({counter}).xlsx"
+        counter += 1
+
+    # Se genera primero en un temporal local y luego se mueve al destino.
+    fd, temp_name = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    temp_file = Path(temp_name)
+
+    try:
+        wb.save(temp_file)
+
+        try:
+            shutil.move(str(temp_file), output)
+        except PermissionError:
+            raise SystemExit(
+                f"No se pudo guardar {output}: sin permisos en la carpeta"
+            )
+
+    finally:
+        if temp_file.exists():
+            temp_file.unlink()
+
+    return output
+
+
+# ============================================================
+# HALLAZGOS CRITICAL / HIGH
+# ============================================================
+
+CH_PREFIX = "SecurityHub - Critical-High - "
+CH_SEVERITIES = ["CRITICAL", "HIGH"]
+CH_SHEET_PREFIX = "Critical-High "
+CH_COLUMNS = [
+    "Cuenta", "Control", "Título", "Severidad", "Tipo de recurso",
+    "ResourceId", "Región", "Entorno", "Grupo"
+]
+CH_INFO_SHEET = "Info Controles"
+CH_SECOPS_INFO_SHEET = "Critical-High Info"
+CH_INFO_COLUMNS = [
+    "Control ID", "Título", "Severidad", "Descripción", "Enlace de remediación"
+]
+CH_EMPTY_TEXT = "Sin hallazgos Critical/High"
+
+
+def query_critical_high(profile):
+    """Hallazgos FAILED / NEW / ACTIVE de Security Hub con severidad Critical o High."""
+
+    print(f"Profile={profile} Critical/High")
+
+    session = boto3.Session(
+        profile_name=profile,
+        region_name=REGION
+    )
+
+    client = session.client("securityhub")
+
+    filters = {
+        "SeverityLabel": [
+            {"Value": s, "Comparison": "EQUALS"} for s in CH_SEVERITIES
+        ],
+        "ComplianceStatus": [{"Value": "FAILED", "Comparison": "EQUALS"}],
+        "WorkflowStatus": [{"Value": "NEW", "Comparison": "EQUALS"}],
+        "RecordState": [{"Value": "ACTIVE", "Comparison": "EQUALS"}],
+        "ProductName": [{"Value": "Security Hub", "Comparison": "EQUALS"}]
+    }
+
+    findings = []
+
+    for page in client.get_paginator("get_findings").paginate(
+        Filters=filters,
+        PaginationConfig={"PageSize": 100}
+    ):
+        findings.extend(page.get("Findings", []))
+
+    return findings
+
+
+def critical_high_rows(findings, titles=None):
+    """Una fila por hallazgo (primer recurso), ordenadas por severidad, control y recurso."""
+
+    rows = []
+
+    for finding in findings:
+
+        resources = finding.get("Resources") or [{}]
+        resource = resources[0]
+        entorno, grupo = get_tags(resource)
+
+        control = (
+            finding.get("Compliance", {}).get("SecurityControlId")
+            or finding.get("ProductFields", {}).get("ControlId")
+            or "None"
+        )
+
+        rows.append({
+            "Cuenta": finding.get("AwsAccountId", "None"),
+            "Control": control,
+            "Título": (titles or {}).get(control) or finding.get("Title"),
+            "Severidad": str(finding.get("Severity", {}).get("Label", "")).title(),
+            "Tipo de recurso": resource.get("Type", "None"),
+            "ResourceId": resource.get("Id", "None"),
+            "Región": resource.get("Region") or finding.get("Region", "None"),
+            "Entorno": entorno,
+            "Grupo": grupo
+        })
+
+    # Sin hallazgos consolidados, Security Hub genera un hallazgo por
+    # estandar habilitado para el mismo control y recurso: se deja una
+    # fila por (cuenta, control, recurso).
+    unique = {}
+
+    for row in rows:
+        unique.setdefault(
+            (row["Cuenta"], row["Control"], row["ResourceId"]), row
+        )
+
+    rows = list(unique.values())
+
+    order = {s.title(): i for i, s in enumerate(CH_SEVERITIES)}
+
+    rows.sort(key=lambda r: (
+        order.get(r["Severidad"], len(order)),
+        str(r["Control"]),
+        str(r["ResourceId"])
+    ))
+
+    return rows
+
+
+def collect_critical_high(catalog=None):
+    """{cuenta: filas} para cada perfil de ACCOUNT_PROFILES."""
+
+    data = {}
+
+    for profile in ACCOUNT_PROFILES:
+
+        account = profile.upper()
+
+        try:
+            data[account] = critical_high_rows(
+                query_critical_high(profile),
+                {k: v.get("title") for k, v in (catalog or {}).items()}
+            )
+        except Exception as e:
+            raise SystemExit(
+                f"ERROR consultando Critical/High en {profile}: {e}"
+            )
+
+        print(f"{account}: {len(data[account])} hallazgos Critical/High")
+
+    return data
+
+
+def write_critical_high_sheet(wb, name, rows):
+    """Crea (o recrea al final) una hoja con los hallazgos Critical/High."""
+
+    if name in wb.sheetnames:
+        del wb[name]
+
+    ws = wb.create_sheet(name)
+
+    ws.append(CH_COLUMNS)
+
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = HEADER_FILL
+
+    if rows:
+        for row in rows:
+            ws.append([row.get(c) for c in CH_COLUMNS])
+    else:
+        ws.append([CH_EMPTY_TEXT])
+
+    critical_font = Font(color="C00000", bold=True)
+    sev_col = CH_COLUMNS.index("Severidad") + 1
+
+    for r in range(2, ws.max_row + 1):
+
+        if ws.cell(row=r, column=sev_col).value == "Critical":
+            ws.cell(row=r, column=sev_col).font = critical_font
+
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(CH_COLUMNS))}{ws.max_row}"
+
+    widths = {
+        "Cuenta": 14, "Control": 14, "Título": 60, "Severidad": 10,
+        "Tipo de recurso": 26, "ResourceId": 70, "Región": 11,
+        "Entorno": 10, "Grupo": 18
+    }
+
+    for idx, column in enumerate(CH_COLUMNS, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = widths.get(column, 14)
+
+    return ws
+
+
+def get_control_definitions(control_ids):
+    """Title y Description (en ingles) de la API de Security Hub."""
+
+    session = boto3.Session(
+        profile_name=ACCOUNT_PROFILES[0],
+        region_name=REGION
+    )
+
+    client = session.client("securityhub")
+
+    definitions = {}
+
+    for control_id in sorted(control_ids):
+
+        try:
+            data = client.get_security_control_definition(
+                SecurityControlId=control_id
+            )["SecurityControlDefinition"]
+
+            definitions[control_id] = {
+                "Título": data.get("Title"),
+                "Severidad": str(data.get("SeverityRating", "")).title() or None,
+                "Descripción": data.get("Description"),
+                "Enlace de remediación": data.get("RemediationUrl")
+            }
+
+        except Exception as e:
+            print(f"Sin definicion para {control_id}: {e}")
+
+    return definitions
+
+
+_DEFINITIONS_CACHE = {}
+
+
+def ch_definitions(ch_data):
+    """Definiciones de los controles fallidos, consultadas una sola vez."""
+
+    missing = [c for c in failed_control_ids(ch_data) if c not in _DEFINITIONS_CACHE]
+
+    if missing:
+        _DEFINITIONS_CACHE.update(get_control_definitions(missing))
+
+    return _DEFINITIONS_CACHE
+
+
+def failed_control_ids(ch_data):
+    """Controles con hallazgos Critical/High en alguna cuenta, en orden de severidad."""
+
+    order = {s.title(): i for i, s in enumerate(CH_SEVERITIES)}
+    seen = {}
+
+    for rows in ch_data.values():
+        for row in rows:
+            rank = order.get(row["Severidad"], len(order))
+            seen[row["Control"]] = min(rank, seen.get(row["Control"], rank))
+
+    return sorted(seen, key=lambda c: (seen[c], c))
+
+
+def write_control_info_sheet(wb, name, ch_data, definitions, index=None):
+    """Hoja con Control ID, Titulo y Descripcion de cada control fallido."""
+
+    if name in wb.sheetnames:
+        del wb[name]
+
+    ws = wb.create_sheet(name, index=index)
+
+    ws.append(CH_INFO_COLUMNS)
+
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = HEADER_FILL
+
+    fallback = {
+        row["Control"]: {"Título": row["Título"], "Severidad": row["Severidad"]}
+        for rows in ch_data.values()
+        for row in rows
+    }
+
+    controls = failed_control_ids(ch_data)
+
+    if not controls:
+        ws.append([CH_EMPTY_TEXT])
+
+    for control_id in controls:
+
+        info = definitions.get(control_id, {})
+
+        ws.append([
+            control_id,
+            info.get("Título") or fallback.get(control_id, {}).get("Título"),
+            info.get("Severidad") or fallback.get(control_id, {}).get("Severidad"),
+            info.get("Descripción"),
+            info.get("Enlace de remediación")
+        ])
+
+        url = info.get("Enlace de remediación")
+
+        if url:
+            link = ws.cell(row=ws.max_row, column=len(CH_INFO_COLUMNS))
+            link.hyperlink = url
+            link.style = "Hyperlink"
+
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(CH_INFO_COLUMNS))}{ws.max_row}"
+
+    sev_col = CH_INFO_COLUMNS.index("Severidad") + 1
+
+    for r in range(2, ws.max_row + 1):
+        if ws.cell(row=r, column=sev_col).value == "Critical":
+            ws.cell(row=r, column=sev_col).font = Font(color="C00000", bold=True)
+
+    for col, width in {"A": 16, "B": 55, "C": 11, "D": 90, "E": 45}.items():
+        ws.column_dimensions[col].width = width
+
+    return ws
+
+
+def generate_critical_high_excel(ch_data):
+    """Libro nuevo con una hoja por cuenta."""
+
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    for account, rows in ch_data.items():
+        write_critical_high_sheet(wb, account, rows)
+
+    write_control_info_sheet(
+        wb, CH_INFO_SHEET, ch_data, ch_definitions(ch_data)
+    )
+
+    return save_to_report_dir(
+        wb,
+        report_filename(CH_PREFIX)
+    )
+
+
+def generate_secops_excel(documents, rows, summary, ch_data=None):
 
     base_file = latest_secops_base_file()
 
@@ -1167,44 +1535,20 @@ def generate_secops_excel(documents, rows, summary):
     # Total checks y SBL General son formulas: Excel las recalcula al abrir.
     wb.calculation.fullCalcOnLoad = True
 
-    output = (
-        get_secops_output_dir() /
-        f"{SECOPS_PREFIX}{datetime.now():%d%m%Y}.xlsx"
-    )
+    if ch_data:
+        write_control_info_sheet(
+            wb, CH_SECOPS_INFO_SHEET, ch_data, ch_definitions(ch_data)
+        )
 
-    # Se genera primero en un temporal local para no borrar el archivo
-    # de OneDrive si la generacion falla.
-    fd, temp_name = tempfile.mkstemp(suffix=".xlsx")
-    os.close(fd)
-    temp_file = Path(temp_name)
-
-    try:
-        wb.save(temp_file)
-
-        # OneDrive no sincroniza bien un archivo sobrescrito:
-        # si ya existe, se elimina antes de dejar la version nueva.
-        if output.exists():
-            try:
-                output.unlink()
-            except PermissionError:
-                raise SystemExit(
-                    f"No se pudo eliminar {output}: "
-                    "el archivo esta abierto o sin permisos"
-                )
-            print(f"Archivo existente eliminado: {output}")
-
-        try:
-            shutil.move(str(temp_file), output)
-        except PermissionError:
-            raise SystemExit(
-                f"No se pudo guardar {output}: sin permisos en la carpeta"
+        for account, ch_rows in ch_data.items():
+            write_critical_high_sheet(
+                wb, f"{CH_SHEET_PREFIX}{account}", ch_rows
             )
 
-    finally:
-        if temp_file.exists():
-            temp_file.unlink()
-
-    return output
+    return save_to_report_dir(
+        wb,
+        report_filename(SECOPS_PREFIX)
+    )
 
 
 # ============================================================
@@ -1360,10 +1704,18 @@ def main():
     shutil.copy2(OUTPUT_FILE, ARCHIVE_OUTPUT_FILE)
 
     secops_output = None
+    ch_output = None
+    ch_data = None
+
+    if args.excel or args.critical_high:
+        ch_data = collect_critical_high(control_catalog)
+
+    if args.critical_high:
+        ch_output = generate_critical_high_excel(ch_data)
 
     if args.excel:
         secops_output = generate_secops_excel(
-            documents, rows, summary
+            documents, rows, summary, ch_data
         )
 
     print("\n")
@@ -1381,6 +1733,12 @@ def main():
         print(
             f"Excel SecOps: "
             f"{secops_output}"
+        )
+
+    if ch_output:
+        print(
+            f"Excel Critical/High: "
+            f"{ch_output}"
         )
 
     print("=" * 60)
